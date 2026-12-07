@@ -1,19 +1,23 @@
 import AppKit
+import ServiceManagement
 import WidgetKit
 
-/// Background helper for the Shortcut Pad widget.
+/// Background helper for the Shortcut Pad widget. No window, no Dock icon
+/// (LSUIElement); stays running and starts at login.
 ///
-/// The widget is sandboxed and cannot launch processes, so each tile opens
-/// `shortcutpad://run?name=<shortcut>`. macOS hands that URL to this app,
-/// which runs `/usr/bin/shortcuts run <name>` and quits. No window, no Dock icon
-/// (LSUIElement).
+/// - The widget is sandboxed and cannot launch processes, so a tile tap
+///   (RunShortcutIntent) either runs here directly or reaches us through
+///   `shortcutpad://run?name=<shortcut>`; we run `/usr/bin/shortcuts run`.
+/// - Every few seconds we read `shortcuts list` (≈10 ms) and, when it changed,
+///   publish it into the widget's container and reload the widget, so deleted
+///   or renamed shortcuts disappear from the tiles and the edit-sheet picker.
 ///
 /// URLs:
 ///   shortcutpad://run?name=Sleep   run a shortcut
-///   shortcutpad://refresh          only refresh the widget's shortcut list
+///   shortcutpad://refresh          republish the shortcut list now
 @main
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var handledURL = false
+    private var watchTimer: Timer?
 
     static func main() {
         let app = NSApplication.shared
@@ -24,30 +28,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // If the system launches us to perform RunShortcutIntent, report
-        // errors and quit when done (no welcome dialog).
+        // Taps the system routes to RunShortcutIntent in this process.
         ShortcutRunner.onAppRun = { [weak self] name, result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.handledURL = true
-                self.report(name, result)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { NSApp.terminate(nil) }
-            }
+            DispatchQueue.main.async { self?.report(name, result) }
         }
-        ShortcutCatalog.publishToWidget()
 
-        // Opened by hand (Finder/Spotlight) rather than by a widget tap:
-        // explain where the widget lives, then quit.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-            guard let self, !self.handledURL else { return }
-            self.showWelcome()
+        registerLoginItem()
+
+        ShortcutCatalog.publishIfChanged(force: true)
+        watchTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in
+            ShortcutCatalog.publishIfChanged()
         }
+        watchTimer?.tolerance = 1
+    }
+
+    /// Opened again by hand (Finder/Spotlight) while already running.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        alert("Shortcut Pad đang chạy nền",
+              "Thêm widget: chuột phải desktop → Edit Widgets… → tìm “Shortcut Pad”.\n"
+            + "Đổi shortcut từng ô: chuột phải widget → Edit “Shortcut Pad”.")
+        return false
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        handledURL = true
         for url in urls { handle(url) }
-        NSApp.terminate(nil)
     }
 
     private func handle(_ url: URL) {
@@ -57,16 +61,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let name = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "name" })?.value ?? ""
             guard !name.isEmpty else { return }
-            run(shortcut: name)
+            // Off the main thread: `shortcuts run` blocks until the shortcut ends.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let result = ShortcutRunner.run(name)
+                DispatchQueue.main.async { self?.report(name, result) }
+            }
         case "refresh":
-            break // publishToWidget() already ran at launch
+            ShortcutCatalog.publishIfChanged(force: true)
         default:
             break
         }
     }
 
-    private func run(shortcut name: String) {
-        report(name, ShortcutRunner.run(name))
+    private func registerLoginItem() {
+        let service = SMAppService.mainApp
+        guard service.status != .enabled else { return }
+        do {
+            try service.register()
+        } catch {
+            NSLog("ShortcutPad: login item registration failed: \(error)")
+        }
     }
 
     private func report(_ name: String, _ result: (status: Int32, stderr: String)) {
@@ -75,13 +89,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               result.stderr.isEmpty
                 ? "Mã lỗi \(result.status). Kiểm tra tên shortcut trong widget."
                 : result.stderr)
-    }
-
-    private func showWelcome() {
-        alert("Shortcut Pad đang sẵn sàng",
-              "Thêm widget: chuột phải desktop → Edit Widgets… → tìm “Shortcut Pad”.\n"
-            + "Đổi shortcut từng ô: chuột phải widget → Edit “Shortcut Pad”.")
-        NSApp.terminate(nil)
     }
 
     private func alert(_ title: String, _ text: String) {
@@ -94,40 +101,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 /// Writes the user's shortcut names where the sandboxed widget can read them
-/// (its own container), so the widget's edit sheet can offer a picker.
+/// (its own container).
 enum ShortcutCatalog {
     static let widgetBundleID = "com.binhphuongab.ShortcutPad.Widget"
+    private static var lastPublished: [String]?
 
-    static func publishToWidget() {
-        let names = listShortcuts()
-        guard !names.isEmpty else { return }
+    static func publishIfChanged(force: Bool = false) {
+        guard let names = listShortcuts() else { return }   // command failed: keep old list
+        guard force || names != lastPublished else { return }
 
         let container = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Containers/\(widgetBundleID)/Data")
-        // Only write into a container the system has already created.
+        // Only write into a container the system has already created
+        // (it appears once the widget has been shown).
         guard FileManager.default.fileExists(atPath: container.path) else { return }
 
         let dir = container.appendingPathComponent("Library/Application Support/ShortcutPad")
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(names)
-            try data.write(to: dir.appendingPathComponent("shortcuts.json"), options: .atomic)
+            try JSONEncoder().encode(names)
+                .write(to: dir.appendingPathComponent("shortcuts.json"), options: .atomic)
+            lastPublished = names
             WidgetCenter.shared.reloadAllTimelines()
         } catch {
             NSLog("ShortcutPad: could not publish list: \(error)")
         }
     }
 
-    static func listShortcuts() -> [String] {
+    /// nil when the command itself fails (so a glitch never blanks the widget).
+    static func listShortcuts() -> [String]? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
         task.arguments = ["list"]
         let out = Pipe()
         task.standardOutput = out
         task.standardError = FileHandle.nullDevice
-        guard (try? task.run()) != nil else { return [] }
+        guard (try? task.run()) != nil else { return nil }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
+        guard task.terminationStatus == 0 else { return nil }
         return (String(data: data, encoding: .utf8) ?? "")
             .split(separator: "\n")
             .map { $0.trimmingCharacters(in: .whitespaces) }

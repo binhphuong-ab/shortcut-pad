@@ -6,6 +6,9 @@ slots, unlike the built-in Shortcuts Folder widget on macOS 27.
 - **Medium / small** widget, exactly 4 tiles
 - Tap a tile → the shortcut runs in the background (Shortcuts app doesn't open)
 - Right-click widget → **Edit "Shortcut Pad"** to pick the shortcut for each tile
+  (or **— Trống —** to leave it empty)
+- Only shortcuts that exist are shown: delete or rename one and its tile goes
+  empty within seconds
 - Dark theme with dark-green tiles; readable in the unfocused (accented) desktop style
 
 ## How it works
@@ -14,15 +17,17 @@ slots, unlike the built-in Shortcuts Folder widget on macOS 27.
 widget tile ──RunShortcutIntent──▶ widget (sandboxed)
                                     └─ opens shortcutpad://run?name=…
                                          ▼
-                              ShortcutPad.app (helper, no UI)
+                              ShortcutPad.app (helper, no UI, login item)
                                     └─ /usr/bin/shortcuts run "<name>"
 ```
 
 - `RunShortcutIntent` lives in `Shared/` and is compiled into **both** targets:
   the system looks up an interactive widget's intent metadata in the
   containing app, so an extension-only intent is silently dropped.
-- The helper writes `shortcuts list` into the widget's container so the edit
-  sheet can offer a picker of your real shortcut names.
+- The helper stays running (login item), polls `shortcuts list` every 3 s
+  (~10 ms) and, when it changes, writes it into the widget's container and
+  reloads the widget. The widget blanks tiles whose shortcut no longer exists,
+  and the edit-sheet picker lists only real shortcut names.
 - When another app is focused, macOS renders the widget in `accented` mode,
   which flattens each layer to one tint and ignores opacity — tiles switch to
   outline-only there.
@@ -35,7 +40,9 @@ Requires Xcode (signed in with an Apple ID; a free Personal Team is enough).
 ./build.sh
 ```
 
-Builds, signs automatically, installs to `/Applications`, and registers the
-widget. Then: right-click desktop → **Edit Widgets…** → search "Shortcut Pad".
+Builds, signs automatically, installs to `/Applications`, registers the
+widget, and unregisters the build copy (xcodebuild registers it with
+LaunchServices, where it would otherwise answer `shortcutpad://` and become the
+login item). Then: right-click desktop → **Edit Widgets…** → search "Shortcut Pad".
 
 Apple Silicon only (arm64), macOS 26+.

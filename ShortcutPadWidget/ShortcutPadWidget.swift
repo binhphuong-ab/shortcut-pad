@@ -4,40 +4,53 @@ import WidgetKit
 
 // MARK: - Configuration (right-click widget → Edit "Shortcut Pad")
 
-/// Names come from the host app, which writes `shortcuts list` into this
-/// extension's container. Falls back to the defaults if the list is missing.
+/// Picker options: "— Trống —" first, then the shortcuts that exist right now.
+/// The host app keeps `shortcuts.json` in this extension's container in sync
+/// with `shortcuts list`, so deleted shortcuts drop out of the menu.
 struct ShortcutNameOptions: DynamicOptionsProvider {
     func results() async throws -> [String] {
-        let saved = ShortcutStore.load()
-        return saved.isEmpty ? PadConfigIntent.defaults : saved
+        [PadConfigIntent.emptyOption] + (ShortcutStore.load() ?? [])
     }
 }
 
 struct PadConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Shortcut Pad"
-    static let description = IntentDescription("Chọn 4 shortcut cho 4 ô của widget.")
+    static let description = IntentDescription("Chọn shortcut cho từng ô. Ô không chọn sẽ để trống.")
 
-    static let defaults = ["Close Finder & Preview", "Sleep", "Quit All App", "Quit App"]
+    /// Menu entry meaning "leave this tile empty".
+    static let emptyOption = "— Trống —"
 
-    @Parameter(title: "Ô 1", default: "Close Finder & Preview", optionsProvider: ShortcutNameOptions())
+    // No defaults: a tile shows something only if you picked it.
+    @Parameter(title: "Ô 1", optionsProvider: ShortcutNameOptions())
     var slot1: String?
-    @Parameter(title: "Ô 2", default: "Sleep", optionsProvider: ShortcutNameOptions())
+    @Parameter(title: "Ô 2", optionsProvider: ShortcutNameOptions())
     var slot2: String?
-    @Parameter(title: "Ô 3", default: "Quit All App", optionsProvider: ShortcutNameOptions())
+    @Parameter(title: "Ô 3", optionsProvider: ShortcutNameOptions())
     var slot3: String?
-    @Parameter(title: "Ô 4", default: "Quit App", optionsProvider: ShortcutNameOptions())
+    @Parameter(title: "Ô 4", optionsProvider: ShortcutNameOptions())
     var slot4: String?
 
-    var names: [String] { [slot1, slot2, slot3, slot4].map { $0 ?? "" } }
+    var slots: [String?] { [slot1, slot2, slot3, slot4] }
 }
 
 enum ShortcutStore {
-    static func load() -> [String] {
+    /// The shortcut names published by the host app; nil if never published.
+    static func load() -> [String]? {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
-              let data = try? Data(contentsOf: base.appendingPathComponent("ShortcutPad/shortcuts.json")),
-              let names = try? JSONDecoder().decode([String].self, from: data)
-        else { return [] }
-        return names
+              let data = try? Data(contentsOf: base.appendingPathComponent("ShortcutPad/shortcuts.json"))
+        else { return nil }
+        return try? JSONDecoder().decode([String].self, from: data)
+    }
+
+    /// What each tile shows: the picked name if that shortcut still exists,
+    /// otherwise "" (empty tile). Unpicked or "— Trống —" → "".
+    static func visibleNames(for slots: [String?]) -> [String] {
+        let existing = load().map(Set.init)
+        return slots.map { slot in
+            guard let name = slot, !name.isEmpty, name != PadConfigIntent.emptyOption else { return "" }
+            if let existing, !existing.contains(name) { return "" }   // deleted/renamed
+            return name
+        }
     }
 }
 
@@ -50,16 +63,27 @@ struct PadEntry: TimelineEntry {
 
 struct PadProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> PadEntry {
-        PadEntry(date: .now, names: PadConfigIntent.defaults)
+        PadEntry(date: .now, names: ["", "", "", ""])
     }
 
     func snapshot(for configuration: PadConfigIntent, in context: Context) async -> PadEntry {
-        PadEntry(date: .now, names: configuration.names)
+        if context.isPreview {
+            // Widget gallery: show the first shortcuts you have, so the
+            // preview isn't four blank tiles.
+            let first = Array((ShortcutStore.load() ?? []).prefix(4))
+            return PadEntry(date: .now, names: first + Array(repeating: "", count: 4 - first.count))
+        }
+        return entry(configuration)
     }
 
     func timeline(for configuration: PadConfigIntent, in context: Context) async -> Timeline<PadEntry> {
-        // Static content: only changes when the user edits the widget.
-        Timeline(entries: [PadEntry(date: .now, names: configuration.names)], policy: .never)
+        // The host app reloads us whenever the shortcut list changes; the
+        // periodic refresh is only a safety net.
+        Timeline(entries: [entry(configuration)], policy: .after(.now.addingTimeInterval(15 * 60)))
+    }
+
+    private func entry(_ configuration: PadConfigIntent) -> PadEntry {
+        PadEntry(date: .now, names: ShortcutStore.visibleNames(for: configuration.slots))
     }
 }
 

@@ -22,12 +22,20 @@ APP="build/Release/ShortcutPad.app"
 codesign --verify --deep --strict "$APP"
 
 echo "==> install"
+LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 pkill -x ShortcutPad 2>/dev/null || true
 rm -rf /Applications/ShortcutPad.app
 cp -R "$APP" /Applications/
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/ShortcutPad.app
+$LSREG -f /Applications/ShortcutPad.app
 pluginkit -a /Applications/ShortcutPad.app/Contents/PlugIns/ShortcutPadWidget.appex 2>/dev/null || true
 
-# Publish the shortcut list for the widget's picker (no window: refresh URL quits by itself).
-open -g "shortcutpad://refresh"
+# xcodebuild registers the build copy with LaunchServices too; left there it
+# answers shortcutpad:// URLs and becomes the login item. Drop it.
+pluginkit -r "$PWD/$APP/Contents/PlugIns/ShortcutPadWidget.appex" 2>/dev/null || true
+$LSREG -u "$PWD/$APP" 2>/dev/null || true
+rm -rf "$APP"
+
+# Start the resident helper from /Applications (registers itself as a login
+# item and publishes the shortcut list for the widget).
+open -g -a /Applications/ShortcutPad.app
 echo "==> done: right-click desktop → Edit Widgets… → search “Shortcut Pad”"
