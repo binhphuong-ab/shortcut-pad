@@ -8,12 +8,12 @@ import WidgetKit
 /// - The widget is sandboxed and cannot launch processes, so a tile tap
 ///   (RunShortcutIntent) either runs here directly or reaches us through
 ///   `shortcutpad://run?name=<shortcut>`; we run `/usr/bin/shortcuts run`.
-/// - Every few seconds we read `shortcuts list` (≈10 ms) and, when it changed,
+/// - Every few seconds we read `shortcuts list --show-identifiers` (≈10 ms) and, when it changed,
 ///   publish it into the widget's container and reload the widget, so deleted
 ///   or renamed shortcuts disappear from the tiles and the edit-sheet picker.
 ///
 /// URLs:
-///   shortcutpad://run?name=Sleep   run a shortcut
+///   shortcutpad://run?id=<UUID>&name=Sleep   run a shortcut (id preferred)
 ///   shortcutpad://refresh          republish the shortcut list now
 @main
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -58,12 +58,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard url.scheme == "shortcutpad" else { return }
         switch url.host {
         case "run":
-            let name = URLComponents(url: url, resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "name" })?.value ?? ""
-            guard !name.isEmpty else { return }
+            let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let id = items.first(where: { $0.name == "id" })?.value ?? ""
+            let name = items.first(where: { $0.name == "name" })?.value ?? ""
+            let target = id.isEmpty ? name : id      // `shortcuts run` takes either
+            guard !target.isEmpty else { return }
             // Off the main thread: `shortcuts run` blocks until the shortcut ends.
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let result = ShortcutRunner.run(name)
+                let result = ShortcutRunner.run(target)
                 DispatchQueue.main.async { self?.report(name, result) }
             }
         case "refresh":
@@ -104,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// (its own container).
 enum ShortcutCatalog {
     static let widgetBundleID = "com.binhphuongab.ShortcutPad.Widget"
-    private static var lastPublished: [String]?
+    private static var lastPublished: [ShortcutInfo]?
 
     static func publishIfChanged(force: Bool = false) {
         guard let names = listShortcuts() else { return }   // command failed: keep old list
@@ -129,10 +131,11 @@ enum ShortcutCatalog {
     }
 
     /// nil when the command itself fails (so a glitch never blanks the widget).
-    static func listShortcuts() -> [String]? {
+    /// Lines look like `Close Finder & Preview (E8ACB054-2A55-…)`.
+    static func listShortcuts() -> [ShortcutInfo]? {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
-        task.arguments = ["list"]
+        task.arguments = ["list", "--show-identifiers"]
         let out = Pipe()
         task.standardOutput = out
         task.standardError = FileHandle.nullDevice
@@ -142,7 +145,16 @@ enum ShortcutCatalog {
         guard task.terminationStatus == 0 else { return nil }
         return (String(data: data, encoding: .utf8) ?? "")
             .split(separator: "\n")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
+            .compactMap { parse(String($0)) }
+    }
+
+    /// Splits `Name (ID)` on the LAST " (" so names containing parentheses work.
+    static func parse(_ line: String) -> ShortcutInfo? {
+        let line = line.trimmingCharacters(in: .whitespaces)
+        guard line.hasSuffix(")"), let open = line.range(of: " (", options: .backwards) else { return nil }
+        let name = String(line[..<open.lowerBound])
+        let id = String(line[open.upperBound..<line.index(before: line.endIndex)])
+        guard !name.isEmpty, !id.isEmpty else { return nil }
+        return ShortcutInfo(id: id, name: name)
     }
 }

@@ -3,6 +3,14 @@ import AppKit
 import Foundation
 import os
 
+/// One shortcut as published by the helper app (`shortcuts list --show-identifiers`).
+/// The widget stores tiles by `id`, so renames keep working and deleted
+/// shortcuts can be recognised.
+struct ShortcutInfo: Codable, Hashable {
+    let id: String
+    let name: String
+}
+
 /// The action behind each widget tile.
 ///
 /// Compiled into BOTH the app and the widget: the system looks up an
@@ -11,17 +19,24 @@ import os
 /// OpenURLIntent) is silently dropped.
 struct RunShortcutIntent: AppIntent {
     static let title: LocalizedStringResource = "Run Shortcut"
-    static let description = IntentDescription("Chạy một shortcut theo tên.")
+    static let description = IntentDescription("Chạy một shortcut theo ID.")
     static let isDiscoverable = false
 
-    @Parameter(title: "Shortcut")
+    @Parameter(title: "Shortcut ID")
+    var shortcutID: String
+
+    /// For error messages only.
+    @Parameter(title: "Name")
     var name: String
 
     init() {}
-    init(name: String) { self.name = name }
+    init(id: String, name: String) {
+        self.shortcutID = id
+        self.name = name
+    }
 
     func perform() async throws -> some IntentResult {
-        ShortcutRunner.request(name)
+        ShortcutRunner.request(id: shortcutID, name: name)
         return .result()
     }
 }
@@ -34,33 +49,33 @@ enum ShortcutRunner {
     /// Called from the intent. In the sandboxed widget we cannot spawn
     /// processes, so hand off to the helper app via its URL scheme; in the
     /// helper app itself, run directly.
-    static func request(_ name: String) {
-        log.info("request \(name, privacy: .public) from \(isExtension ? "widget" : "app", privacy: .public)")
+    static func request(id: String, name: String) {
+        log.info("request \(name, privacy: .public) [\(id, privacy: .public)] from \(isExtension ? "widget" : "app", privacy: .public)")
         if isExtension {
-            NSWorkspace.shared.open(runURL(name))
+            NSWorkspace.shared.open(runURL(id: id, name: name))
         } else {
-            let result = run(name)
+            let result = run(id)
             onAppRun?(name, result)
         }
     }
 
-    /// Set by the app to show errors and quit afterwards.
+    /// Set by the app to show errors.
     nonisolated(unsafe) static var onAppRun: ((String, (status: Int32, stderr: String)) -> Void)?
 
-    static func runURL(_ name: String) -> URL {
+    static func runURL(id: String, name: String) -> URL {
         var c = URLComponents()
         c.scheme = "shortcutpad"
         c.host = "run"
-        c.queryItems = [URLQueryItem(name: "name", value: name)]
+        c.queryItems = [URLQueryItem(name: "id", value: id), URLQueryItem(name: "name", value: name)]
         return c.url!
     }
 
-    /// Runs `/usr/bin/shortcuts run <name>` (helper app only).
+    /// Runs `/usr/bin/shortcuts run <id-or-name>` (helper app only).
     @discardableResult
-    static func run(_ name: String) -> (status: Int32, stderr: String) {
+    static func run(_ target: String) -> (status: Int32, stderr: String) {
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/shortcuts")
-        task.arguments = ["run", name]
+        task.arguments = ["run", target]
         let errPipe = Pipe()
         task.standardError = errPipe
         task.standardOutput = FileHandle.nullDevice
@@ -71,7 +86,7 @@ enum ShortcutRunner {
         }
         let err = errPipe.fileHandleForReading.readDataToEndOfFile()
         task.waitUntilExit()
-        log.info("ran \(name, privacy: .public) status \(task.terminationStatus)")
+        log.info("ran \(target, privacy: .public) status \(task.terminationStatus)")
         return (task.terminationStatus, String(data: err, encoding: .utf8) ?? "")
     }
 }

@@ -4,12 +4,32 @@ import WidgetKit
 
 // MARK: - Configuration (right-click widget → Edit "Shortcut Pad")
 
-/// Picker options: "— Trống —" first, then the shortcuts that exist right now.
-/// The host app keeps `shortcuts.json` in this extension's container in sync
-/// with `shortcuts list`, so deleted shortcuts drop out of the menu.
-struct ShortcutNameOptions: DynamicOptionsProvider {
-    func results() async throws -> [String] {
-        [PadConfigIntent.emptyOption] + (ShortcutStore.load() ?? [])
+/// A tile's shortcut, stored BY ID. The edit sheet asks `ShortcutQuery` for
+/// the current name of each stored ID, so a renamed shortcut shows its new
+/// name and a deleted one shows nothing.
+struct ShortcutEntity: AppEntity {
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Shortcut"
+    static let defaultQuery = ShortcutQuery()
+
+    /// Picker entry meaning "leave this tile empty".
+    static let empty = ShortcutEntity(id: "none", name: "— Trống —")
+
+    let id: String
+    let name: String
+
+    var displayRepresentation: DisplayRepresentation { DisplayRepresentation(title: "\(name)") }
+}
+
+struct ShortcutQuery: EntityQuery {
+    /// Resolves stored IDs; IDs that no longer exist are simply not returned.
+    func entities(for identifiers: [String]) async throws -> [ShortcutEntity] {
+        let all = Dictionary(uniqueKeysWithValues: ShortcutStore.pickerEntities().map { ($0.id, $0) })
+        return identifiers.compactMap { all[$0] }
+    }
+
+    /// The picker: "— Trống —" first, then the shortcuts that exist now.
+    func suggestedEntities() async throws -> [ShortcutEntity] {
+        ShortcutStore.pickerEntities()
     }
 }
 
@@ -17,39 +37,35 @@ struct PadConfigIntent: WidgetConfigurationIntent {
     static let title: LocalizedStringResource = "Shortcut Pad"
     static let description = IntentDescription("Chọn shortcut cho từng ô. Ô không chọn sẽ để trống.")
 
-    /// Menu entry meaning "leave this tile empty".
-    static let emptyOption = "— Trống —"
-
     // No defaults: a tile shows something only if you picked it.
-    @Parameter(title: "Ô 1", optionsProvider: ShortcutNameOptions())
-    var slot1: String?
-    @Parameter(title: "Ô 2", optionsProvider: ShortcutNameOptions())
-    var slot2: String?
-    @Parameter(title: "Ô 3", optionsProvider: ShortcutNameOptions())
-    var slot3: String?
-    @Parameter(title: "Ô 4", optionsProvider: ShortcutNameOptions())
-    var slot4: String?
+    @Parameter(title: "Ô 1") var slot1: ShortcutEntity?
+    @Parameter(title: "Ô 2") var slot2: ShortcutEntity?
+    @Parameter(title: "Ô 3") var slot3: ShortcutEntity?
+    @Parameter(title: "Ô 4") var slot4: ShortcutEntity?
 
-    var slots: [String?] { [slot1, slot2, slot3, slot4] }
+    var slotIDs: [String?] { [slot1, slot2, slot3, slot4].map { $0?.id } }
 }
 
 enum ShortcutStore {
-    /// The shortcut names published by the host app; nil if never published.
-    static func load() -> [String]? {
+    /// Published by the host app into this extension's container; nil if never published.
+    static func load() -> [ShortcutInfo]? {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
               let data = try? Data(contentsOf: base.appendingPathComponent("ShortcutPad/shortcuts.json"))
         else { return nil }
-        return try? JSONDecoder().decode([String].self, from: data)
+        return try? JSONDecoder().decode([ShortcutInfo].self, from: data)
     }
 
-    /// What each tile shows: the picked name if that shortcut still exists,
-    /// otherwise "" (empty tile). Unpicked or "— Trống —" → "".
-    static func visibleNames(for slots: [String?]) -> [String] {
-        let existing = load().map(Set.init)
-        return slots.map { slot in
-            guard let name = slot, !name.isEmpty, name != PadConfigIntent.emptyOption else { return "" }
-            if let existing, !existing.contains(name) { return "" }   // deleted/renamed
-            return name
+    static func pickerEntities() -> [ShortcutEntity] {
+        [ShortcutEntity.empty] + (load() ?? []).map { ShortcutEntity(id: $0.id, name: $0.name) }
+    }
+
+    /// What each tile shows: the shortcut with that ID under its CURRENT name,
+    /// or nil (empty tile) if unpicked, "— Trống —", or deleted.
+    static func tiles(for ids: [String?]) -> [ShortcutInfo?] {
+        let byID = Dictionary(uniqueKeysWithValues: (load() ?? []).map { ($0.id, $0) })
+        return ids.map { id in
+            guard let id, id != ShortcutEntity.empty.id else { return nil }
+            return byID[id]
         }
     }
 }
@@ -58,20 +74,19 @@ enum ShortcutStore {
 
 struct PadEntry: TimelineEntry {
     let date: Date
-    let names: [String]
+    let tiles: [ShortcutInfo?]
 }
 
 struct PadProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> PadEntry {
-        PadEntry(date: .now, names: ["", "", "", ""])
+        PadEntry(date: .now, tiles: [nil, nil, nil, nil])
     }
 
     func snapshot(for configuration: PadConfigIntent, in context: Context) async -> PadEntry {
         if context.isPreview {
-            // Widget gallery: show the first shortcuts you have, so the
-            // preview isn't four blank tiles.
-            let first = Array((ShortcutStore.load() ?? []).prefix(4))
-            return PadEntry(date: .now, names: first + Array(repeating: "", count: 4 - first.count))
+            // Widget gallery: show your first shortcuts so the preview isn't blank.
+            let first: [ShortcutInfo?] = Array((ShortcutStore.load() ?? []).prefix(4))
+            return PadEntry(date: .now, tiles: first + Array(repeating: nil, count: 4 - first.count))
         }
         return entry(configuration)
     }
@@ -83,7 +98,7 @@ struct PadProvider: AppIntentTimelineProvider {
     }
 
     private func entry(_ configuration: PadConfigIntent) -> PadEntry {
-        PadEntry(date: .now, names: ShortcutStore.visibleNames(for: configuration.slots))
+        PadEntry(date: .now, tiles: ShortcutStore.tiles(for: configuration.slotIDs))
     }
 }
 
@@ -111,7 +126,7 @@ func symbol(for name: String) -> String {
 }
 
 struct Tile: View {
-    let name: String
+    let shortcut: ShortcutInfo?
     let compact: Bool
 
     /// .fullColor on the active desktop; .accented when another app is in
@@ -123,34 +138,37 @@ struct Tile: View {
     private var vibrant: Bool { mode != .fullColor }
 
     var body: some View {
-        if name.isEmpty {
-            if vibrant {
-                Color.clear
-            } else {
-                RoundedRectangle(cornerRadius: compact ? 12 : 16, style: .continuous)
-                    .fill(Palette.empty)
-            }
+        if let shortcut {
+            button(shortcut)
+        } else if vibrant {
+            Color.clear
         } else {
-            Button(intent: RunShortcutIntent(name: name)) {
-                VStack(alignment: .leading, spacing: compact ? 2 : 6) {
-                    Image(systemName: symbol(for: name))
-                        .font(.system(size: compact ? 13 : 17, weight: .semibold))
-                        .foregroundStyle(vibrant ? Color.white : Palette.icon)
-                        .widgetAccentable()
-                    Spacer(minLength: 0)
-                    Text(name)
-                        .font(.system(size: compact ? 10 : 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(compact ? 2 : 2)
-                        .minimumScaleFactor(0.8)
-                        .multilineTextAlignment(.leading)
-                }
-                .padding(compact ? 8 : 11)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background(tileBackground)
-            }
-            .buttonStyle(.plain)
+            RoundedRectangle(cornerRadius: compact ? 12 : 16, style: .continuous)
+                .fill(Palette.empty)
         }
+    }
+
+    private func button(_ shortcut: ShortcutInfo) -> some View {
+        let name = shortcut.name
+        return Button(intent: RunShortcutIntent(id: shortcut.id, name: name)) {
+            VStack(alignment: .leading, spacing: compact ? 2 : 6) {
+                Image(systemName: symbol(for: name))
+                    .font(.system(size: compact ? 13 : 17, weight: .semibold))
+                    .foregroundStyle(vibrant ? Color.white : Palette.icon)
+                    .widgetAccentable()
+                Spacer(minLength: 0)
+                Text(name)
+                    .font(.system(size: compact ? 10 : 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(compact ? 2 : 2)
+                    .minimumScaleFactor(0.8)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(compact ? 8 : 11)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(tileBackground)
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder private var tileBackground: some View {
@@ -171,10 +189,10 @@ struct PadView: View {
     var body: some View {
         let compact = family == .systemSmall
         let gap: CGFloat = compact ? 6 : 8
-        let n = entry.names + Array(repeating: "", count: max(0, 4 - entry.names.count))
+        let t = entry.tiles + Array(repeating: nil, count: max(0, 4 - entry.tiles.count))
         VStack(spacing: gap) {
-            HStack(spacing: gap) { Tile(name: n[0], compact: compact); Tile(name: n[1], compact: compact) }
-            HStack(spacing: gap) { Tile(name: n[2], compact: compact); Tile(name: n[3], compact: compact) }
+            HStack(spacing: gap) { Tile(shortcut: t[0], compact: compact); Tile(shortcut: t[1], compact: compact) }
+            HStack(spacing: gap) { Tile(shortcut: t[2], compact: compact); Tile(shortcut: t[3], compact: compact) }
         }
         .containerBackground(for: .widget) { Palette.background }
     }
@@ -188,7 +206,7 @@ struct ShortcutPadWidget: Widget {
             PadView(entry: entry)
         }
         .configurationDisplayName("Shortcut Pad")
-        .description("4 shortcut trong một ô 2×2.")
+        .description("4 shortcut trong một ô 2×2. Ô không chọn sẽ để trống.")
         .supportedFamilies([.systemSmall, .systemMedium])
     }
 }
